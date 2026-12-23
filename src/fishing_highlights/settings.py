@@ -20,7 +20,7 @@ class AnalysisSettings:
     video_url: str | None = None
     temperature: float = 0
     sleep_seconds: float = 1
-    retries: int = 3
+    retries: int = 5
 
 
 @dataclass
@@ -29,6 +29,16 @@ class TrimSettings:
     pad: float = 10
     merge_gap: float = 60
     max_duration: float = 90
+
+
+@dataclass
+class CatchSettings:
+    lead_in: float = 3  # seconds shown before the bite
+    result_seconds: float = 25  # most time spent on the landed fish
+    landing_seconds: float = 6  # part of the result kept before jumping to the best look
+    lost_seconds: float = 3  # reaction shown after a fish gets away
+    max_duration: float = 90
+    min_cut: float = 3  # a shorter jump looks like a glitch
 
 
 @dataclass

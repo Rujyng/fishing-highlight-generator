@@ -2,8 +2,8 @@ aws sts get-caller-identity
 ffmpeg -version
 ffprobe -version
 
-PYTHONPATH=src python -m fishing_highlights --analyzer gemini --video vids/live_fishing.mp4 --window-seconds 10 --min-score 90
-PYTHONPATH=src python -m fishing_highlights --analyzer gemini --video vids/live_fishing2.mp4 --window-seconds 10 --min-score 90
+PYTHONPATH=src python -m fishing_highlights --analyzer gemini --video vids/live_fishing.mp4 --create-highlights
+PYTHONPATH=src python -m fishing_highlights --analyzer gemini --video vids/live_fishing2.mp4 --create-highlights
 
 PYTHONPATH=src python -m fishing_highlights --analyzer twelvelabs --video vids/live_fishing.mp4 --window-seconds 30 --stride-seconds 20
 

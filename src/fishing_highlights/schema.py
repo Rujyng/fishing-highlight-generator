@@ -24,13 +24,20 @@ def build_analysis_result(
     video_path: Path,
     candidate_highlights: list[dict[str, Any]],
     all_scored_windows: list[dict[str, Any]],
+    catches: list[dict[str, Any]] | None = None,
+    stories: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    return {
+    result = {
         "video_name": video_path.name,
         "video_stem": video_path.stem,
         "candidate_highlights": candidate_highlights,
         "all_scored_windows": all_scored_windows,
     }
+    if catches is not None:
+        result["catches"] = catches
+    if stories is not None:
+        result["stories"] = stories
+    return result
 
 
 def write_result(output_path: Path, result: dict[str, Any]) -> None:

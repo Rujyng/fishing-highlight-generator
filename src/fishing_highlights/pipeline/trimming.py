@@ -7,8 +7,9 @@ from pathlib import Path
 
 from ..config import JSON_RESULTS_DIR, LOCAL_HIGHLIGHTS_DIR
 from ..schema import INTERESTING_EVENTS
-from ..settings import TrimSettings
+from ..settings import CatchSettings, TrimSettings
 from ..video import get_video_duration
+from .speech import align_stories
 
 
 def load_interesting_windows_from_result(data, min_score):
@@ -126,6 +127,118 @@ def merge_windows(windows, video_duration, pad=10, merge_gap=80, max_duration=90
     return clips
 
 
+def build_catch_clip(bite, landed, end, video_duration, best_look=None, settings=None):
+    """Build one clip that tells the story of a catch: bite, reeling, result.
+
+    All times are seconds in the original video: when the rod is first pulled, when the
+    fish is landed, and when the result is over. best_look is when the fish is first shown
+    well after landing; if that is much later, the result jumps ahead to it. The bite and the
+    result are always kept. A clip that is too long loses the middle of the reeling.
+    """
+    settings = settings or CatchSettings()
+    if not 0 <= bite <= landed <= end or landed > video_duration:
+        raise ValueError(
+            f"Catch times must be in order and inside the video: "
+            f"bite={bite}, landed={landed}, end={end}, video_duration={video_duration}"
+        )
+    if best_look is not None and not landed <= best_look < min(end, video_duration):
+        raise ValueError(f"best_look={best_look} must be between landed={landed} and end={end}")
+    if settings.landing_seconds >= settings.result_seconds:
+        raise ValueError("landing_seconds must be shorter than result_seconds")
+    if settings.lead_in + settings.result_seconds >= settings.max_duration:
+        raise ValueError("max_duration must leave room for reeling after lead_in and result_seconds")
+
+    start = max(0, bite - settings.lead_in)
+    last_moment = min(end, video_duration)
+    landing_end = landed + settings.landing_seconds
+
+    if best_look is not None and best_look - landing_end >= settings.min_cut:
+        look_end = best_look + settings.result_seconds - settings.landing_seconds
+        spans = [(start, landing_end), (best_look, min(look_end, last_moment))]
+    else:
+        spans = [(start, min(landed + settings.result_seconds, last_moment))]
+
+    excess = sum(span_end - span_start for span_start, span_end in spans) - settings.max_duration
+    if excess > 0:
+        final_start, final_end = spans[-1]
+        final_result = final_end - max(final_start, landed)
+        if excess < settings.min_cut and final_result >= 2 * settings.min_cut:
+            # Barely too long: end a moment earlier instead of making a tiny jump in the reeling
+            spans[-1] = (final_start, final_end - excess)
+        else:
+            middle = (bite + landed) / 2
+            spans[:1] = [(start, middle - excess / 2), (middle + excess / 2, spans[0][1])]
+
+    segments = [
+        {
+            "start": round(span_start, 2),
+            "end": round(span_end, 2),
+            "duration": round(span_end - span_start, 2),
+        }
+        for span_start, span_end in spans
+    ]
+    return {
+        "start": segments[0]["start"],
+        "end": segments[-1]["end"],
+        "segments": segments,
+        "duration": round(sum(segment["duration"] for segment in segments), 2),
+        "event_types": ["full_catch"],
+    }
+
+
+def build_catch_clips(catches, video_duration, max_duration):
+    settings = CatchSettings(max_duration=max_duration)
+    clips = []
+    for catch in catches:
+        bite, landed, end = catch["bite"], catch["landed"], catch["end"]
+        if bite is None:
+            bite = landed  # nothing to show before the landing
+        if landed is None:
+            # The fish got away: that moment takes the place of the landing
+            landed, end = end, end + settings.lost_seconds
+        clips.append(
+            {
+                **build_catch_clip(bite, landed, end, video_duration, catch["best_look"], settings),
+                "event_types": [catch["type"]],
+                "summary": catch["summary"],
+                "interest": catch.get("interest", 0),
+            }
+        )
+    return clips
+
+
+def rank_clips(clips):
+    """Put full catches first, then other catches, then stories, each from most to least interesting."""
+
+    def order(clip):
+        kind = clip["event_types"][0]
+        group = {"full_catch": 0, "partial_catch": 1, "lost_fish": 1}.get(kind, 2)
+        return group, -clip["interest"], clip["start"]
+
+    return [{"rank": rank, **clip} for rank, clip in enumerate(sorted(clips, key=order), start=1)]
+
+
+def build_story_clips(stories):
+    clips = []
+    for story in stories:
+        segment = {
+            "start": story["start"],
+            "end": story["end"],
+            "duration": round(story["end"] - story["start"], 2),
+        }
+        clips.append(
+            {
+                **segment,
+                "segments": [segment],
+                "event_types": [story["type"]],
+                "summary": story["title"],
+                "quote": story["quote"],
+                "interest": story["interest"],
+            }
+        )
+    return clips
+
+
 def trim_video(video_path, output_path, segments):
     temp_files = []
 
@@ -143,8 +256,17 @@ def trim_video(video_path, output_path, segments):
                 str(video_path),
                 "-t",
                 str(segment["duration"]),
-                "-c",
-                "copy",
+                # Re-encode: copying can only start on a keyframe, up to seconds too early
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "20",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
                 str(temp_path),
             ],
             check=True,
@@ -187,19 +309,22 @@ def create_highlights_from_result(video_path, result, output_dir=None, settings=
     output_dir.mkdir(parents=True, exist_ok=True)
 
     video_duration = get_video_duration(video_path)
-    windows = load_interesting_windows_from_result(result, settings.min_score)
+    if "catches" in result:
+        clips = build_catch_clips(result["catches"], video_duration, settings.max_duration)
+        clips += build_story_clips(align_stories(video_path, result.get("stories", []), video_duration))
+        clips = rank_clips(clips)
+    else:
+        clips = merge_windows(
+            load_interesting_windows_from_result(result, settings.min_score),
+            video_duration=video_duration,
+            pad=settings.pad,
+            merge_gap=settings.merge_gap,
+            max_duration=settings.max_duration,
+        )
 
-    if not windows:
-        print("No interesting windows found.")
+    if not clips:
+        print("No highlights found.")
         return {"clips": [], "output_dir": str(output_dir)}
-
-    clips = merge_windows(
-        windows,
-        video_duration=video_duration,
-        pad=settings.pad,
-        merge_gap=settings.merge_gap,
-        max_duration=settings.max_duration,
-    )
 
     for index, clip in enumerate(clips, start=1):
         event = "_and_".join(clip["event_types"])

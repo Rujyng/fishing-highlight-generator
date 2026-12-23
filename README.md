@@ -42,6 +42,19 @@ python -m pip install -e .
 fishing-highlights --video vids/live_fishing.mp4
 ```
 
+## What counts as a highlight
+
+With the default Gemini analyzer, each run looks for:
+
+- **Full catches:** the bite, the reeling and the result in one clip of up to 90 seconds. Long
+  reeling is cut in the middle, and the result can jump ahead to the best look at the fish.
+- **Fish that got away:** from the bite to a few seconds after the fish is lost.
+- **Stories, thoughts, tips and facts:** up to three moments when the angler says something that
+  makes sense on its own. Whisper lines these clips up with whole sentences.
+
+Clips are numbered in that order, and from most to least interesting within each kind. The
+Rekognition and TwelveLabs analyzers find moments when a fish is visible instead.
+
 ## Repository Layout
 
 ```text

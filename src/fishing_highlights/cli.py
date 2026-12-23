@@ -43,7 +43,7 @@ def parse_args(argv=None, default_analyzer=None):
     parser.add_argument("--model-name", default=None, help="Provider model name.")
     parser.add_argument("--temperature", type=float, default=0)
     parser.add_argument("--sleep-seconds", type=float, default=1)
-    parser.add_argument("--retries", type=int, default=3)
+    parser.add_argument("--retries", type=int, default=AnalysisSettings.retries)
 
     parser.add_argument("--create-highlights", action="store_true")
     parser.add_argument("--include-captions", action="store_true")
@@ -105,6 +105,27 @@ def print_top_candidates(candidates, limit=10):
         )
 
 
+def clock(seconds):
+    return "?" if seconds is None else f"{int(seconds) // 60}:{int(seconds) % 60:02d}"
+
+
+def print_catches(catches):
+    for catch in catches:
+        print(
+            f"{catch['type']}: bite {clock(catch['bite'])}, landed {clock(catch['landed'])}, "
+            f"best look {clock(catch['best_look'])}, end {clock(catch['end'])}, "
+            f"interest {catch['interest']} | {catch['summary']}"
+        )
+
+
+def print_stories(stories):
+    for story in stories:
+        print(
+            f"{story['type']}: {clock(story['start'])}-{clock(story['end'])}, "
+            f"interest {story['interest']} | {story['title']}"
+        )
+
+
 def main(argv=None, default_analyzer=None):
     args = parse_args(argv=argv, default_analyzer=default_analyzer)
     video_path = Path(args.video)
@@ -118,8 +139,14 @@ def main(argv=None, default_analyzer=None):
     write_result(output_path, result)
 
     print(f"Saved {output_path}")
-    print(f"Candidates: {len(result.get('candidate_highlights', []))}")
-    print_top_candidates(result["candidate_highlights"])
+    if "catches" in result:
+        print(f"Catches: {len(result['catches'])}")
+        print_catches(result["catches"])
+        print(f"Stories: {len(result.get('stories', []))}")
+        print_stories(result.get("stories", []))
+    else:
+        print(f"Candidates: {len(result.get('candidate_highlights', []))}")
+        print_top_candidates(result["candidate_highlights"])
 
     if args.include_captions:
         args.create_highlights = True
