@@ -56,7 +56,8 @@ fishing-highlights --video vids/live_fishing.mp4
 With the default Gemini analyzer, each run looks for:
 
 - **Full catches:** the bite, the reeling and the result in one clip of up to 90 seconds. Long
-  reeling is cut in the middle, and the result can jump ahead to the best look at the fish.
+  reeling is cut in the middle, and the result can jump ahead to the best look at the fish and
+  to its release.
 - **Fish that got away:** from the bite to a few seconds after the fish is lost.
 - **Landings:** shown on their own when the bite can't be found.
 - **Stories, thoughts, tips and facts:** up to three moments when the angler says something that

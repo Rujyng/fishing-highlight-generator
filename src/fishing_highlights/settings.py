@@ -36,6 +36,7 @@ class CatchSettings:
     lead_in: float = 3  # seconds shown before the bite
     result_seconds: float = 25  # most time spent on the landed fish
     landing_seconds: float = 6  # part of the result kept before jumping to the best look
+    ending_seconds: float = 10  # part of the result kept for the release, when that is long after the best look
     lost_seconds: float = 3  # reaction shown after a fish gets away
     max_duration: float = 90
     min_cut: float = 3  # a shorter jump looks like a glitch

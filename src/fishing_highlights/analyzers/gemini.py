@@ -132,6 +132,10 @@ Watch this short part of a fishing video and say what really happens in it. Don'
 - who_lands_it: who brings a fish out of the water into their own net, hands or boat. "main angler",
   "someone else" if it is another person nearby, such as a friend in another boat, or "nobody".
 
+Go only by what you see happen in this part. A fish that is already out of the water when the part starts
+was caught earlier: holding, unhooking or releasing it doesn't count as hooking or landing it, and neither
+does talking about it.
+
 These are not catches: animals swimming or jumping freely, underwater views of animals that are not on a
 line, crab pots and nets, and a rod that is only bouncing in its holder.
 """
@@ -574,12 +578,17 @@ def merge_scans(scans):
 
     found = [(scan_end, catch) for scan_end, catches in scans for catch in catches]
     kept = []
-    for _, catch in sorted(found, key=quality, reverse=True):
+    for scan_end, catch in sorted(found, key=quality, reverse=True):
         same = next((i for i, other in enumerate(kept) if is_same_catch(catch, other)), None)
         if same is None:
             kept.append(catch)
-        else:
-            kept[same] = join_halves(kept[same], catch) or kept[same]
+            continue
+        joined = join_halves(kept[same], catch) or kept[same]
+        saw_the_end = catch["landed"] is not None and catch["end"] < scan_end
+        if joined["landed"] is not None and saw_the_end:
+            # The scan that saw the bite may have stopped before the fish was released
+            joined = {**joined, "end": max(joined["end"], catch["end"])}
+        kept[same] = joined
     return sorted(kept, key=catch_begin)
 
 

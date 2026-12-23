@@ -126,8 +126,9 @@ def build_catch_clip(bite, landed, end, video_duration, best_look=None, settings
 
     All times are seconds in the original video: when the rod is first pulled, when the
     fish is landed, and when the result is over. best_look is when the fish is first shown
-    well after landing; if that is much later, the result jumps ahead to it. The bite and the
-    result are always kept. A clip that is too long loses the middle of the reeling.
+    well after landing; if that is much later, the result jumps ahead to it, and then to the
+    release if there isn't time for everything in between. The bite and the result are always
+    kept. A clip that is too long loses the middle of the reeling.
     """
     settings = settings or CatchSettings()
     if not 0 <= bite <= landed <= end or landed > video_duration:
@@ -137,22 +138,27 @@ def build_catch_clip(bite, landed, end, video_duration, best_look=None, settings
         )
     if best_look is not None and not landed <= best_look < min(end, video_duration):
         raise ValueError(f"best_look={best_look} must be between landed={landed} and end={end}")
-    if settings.landing_seconds >= settings.result_seconds:
-        raise ValueError("landing_seconds must be shorter than result_seconds")
+    if settings.landing_seconds + settings.ending_seconds >= settings.result_seconds:
+        raise ValueError("result_seconds must be longer than landing_seconds and ending_seconds together")
     if settings.lead_in + settings.result_seconds >= settings.max_duration:
         raise ValueError("max_duration must leave room for reeling after lead_in and result_seconds")
 
     start = max(0, bite - settings.lead_in)
     last_moment = min(end, video_duration)
     landing_end = landed + settings.landing_seconds
+    max_duration, ending = settings.max_duration, []
 
     if best_look is not None and best_look - landing_end >= settings.min_cut:
         look_end = best_look + settings.result_seconds - settings.landing_seconds
+        if last_moment - look_end >= settings.min_cut:
+            look_end -= settings.ending_seconds
+            max_duration -= settings.ending_seconds
+            ending = [(last_moment - settings.ending_seconds, last_moment)]
         spans = [(start, landing_end), (best_look, min(look_end, last_moment))]
     else:
         spans = [(start, min(landed + settings.result_seconds, last_moment))]
 
-    excess = sum(span_end - span_start for span_start, span_end in spans) - settings.max_duration
+    excess = sum(span_end - span_start for span_start, span_end in spans) - max_duration
     if excess > 0:
         final_start, final_end = spans[-1]
         final_result = final_end - max(final_start, landed)
@@ -169,7 +175,7 @@ def build_catch_clip(bite, landed, end, video_duration, best_look=None, settings
             "end": round(span_end, 2),
             "duration": round(span_end - span_start, 2),
         }
-        for span_start, span_end in spans
+        for span_start, span_end in spans + ending
     ]
     return {
         "start": segments[0]["start"],

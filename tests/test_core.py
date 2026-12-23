@@ -267,6 +267,15 @@ class GeminiCatchTests(unittest.TestCase):
             with self.subTest(seen_late=seen_late):
                 self.assertEqual(merge_scans([(240, [whole]), (360, [seen_late])]), [whole])
 
+    def test_release_seen_only_by_the_later_scan_ends_the_catch(self):
+        whole = catch(113, 175, 235, best_look=228)  # this scan stops before the release
+
+        self.assertEqual(merge_scans([(240, [whole]), (360, [catch(None, 175, 262)])]), [{**whole, "end": 262}])
+        # The other scan doesn't know the ending when it sees none, or when it takes the fish for a lost one
+        for unsure in (catch(None, 175, 360), catch(114, None, 262)):
+            with self.subTest(unsure=unsure):
+                self.assertEqual(merge_scans([(240, [whole]), (360, [unsure])]), [whole])
+
     def test_different_fish_are_all_kept_in_order(self):
         first, lost, second = catch(20, 40, 60), catch(80, None, 90), catch(150, 170, 200)
 
@@ -846,10 +855,23 @@ class CatchClipTests(unittest.TestCase):
         self.assertAlmostEqual(clip["duration"], 90)
 
     def test_result_jumps_ahead_to_a_later_best_look(self):
+        for end in (219, 221.9):
+            with self.subTest(end=end):
+                clip = build_catch_clip(bite=100, landed=130, end=end, video_duration=926, best_look=200)
+                # 6s of landing + 19s of the best look = 25s of result
+                self.assertEqual(spans(clip), [(97, 136), (200, 219)])
+
+    def test_result_also_jumps_to_a_release_long_after_the_best_look(self):
         clip = build_catch_clip(bite=100, landed=130, end=300, video_duration=926, best_look=200)
 
-        # 6s of landing + 19s of the best look = 25s of result
-        self.assertEqual(spans(clip), [(97, 136), (200, 219)])
+        # 6s of landing + 9s of the best look + the last 10s = 25s of result
+        self.assertEqual(spans(clip), [(97, 136), (200, 209), (290, 300)])
+
+    def test_barely_long_catch_keeps_the_whole_release(self):
+        clip = build_catch_clip(bite=100, landed=164, end=300, video_duration=926, best_look=200)
+
+        self.assertEqual(spans(clip), [(97, 170), (200, 207), (290, 300)])
+        self.assertEqual(clip["duration"], 90)
 
     def test_result_does_not_jump_when_the_best_look_is_already_close(self):
         for best_look in (130, 134, 138.9):
@@ -863,10 +885,11 @@ class CatchClipTests(unittest.TestCase):
         self.assertEqual(spans(clip), [(97, 136), (200, 205)])
 
     def test_long_catch_can_cut_the_reeling_and_jump_to_the_best_look(self):
-        clip = build_catch_clip(bite=100, landed=300, end=400, video_duration=926, best_look=350)
-
-        self.assertEqual(spans(clip), [(97, 131), (269, 306), (350, 369)])
-        self.assertEqual(clip["duration"], 90)
+        for end, result in ((369, [(350, 369)]), (400, [(350, 359), (390, 400)])):
+            with self.subTest(end=end):
+                clip = build_catch_clip(bite=100, landed=300, end=end, video_duration=926, best_look=350)
+                self.assertEqual(spans(clip), [(97, 131), (269, 306), *result])
+                self.assertEqual(clip["duration"], 90)
 
     def test_best_look_outside_the_result_is_rejected(self):
         for best_look in (120, 300):
