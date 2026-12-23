@@ -35,6 +35,12 @@ Create highlights with captions:
 PYTHONPATH=src python -m fishing_highlights --video vids/live_fishing.mp4 --include-captions
 ```
 
+Captions need an FFmpeg with the `subtitles` filter, such as Homebrew's `ffmpeg-full`. If several
+are installed, the first one on your `PATH` that has it is used.
+
+Set `FISHING_HIGHLIGHTS_ANALYZER` to change the default backend. Rekognition runs upload the video to
+your S3 bucket and delete it afterwards, which needs the `s3:DeleteObject` permission.
+
 After installing the package in editable mode, you can use the cleaner console command:
 
 ```bash
@@ -53,7 +59,11 @@ With the default Gemini analyzer, each run looks for:
   makes sense on its own. Whisper lines these clips up with whole sentences.
 
 Clips are numbered in that order, and from most to least interesting within each kind. The
-Rekognition and TwelveLabs analyzers find moments when a fish is visible instead.
+Rekognition and TwelveLabs analyzers find moments when a fish is visible instead, best first, and
+keep the best 90 seconds when the fish stays in view for longer.
+
+Each run saves its clips in `highlights/<video name>/` and replaces the ones the last run made there.
+Other files in that folder are left alone.
 
 ## Repository Layout
 

@@ -8,7 +8,7 @@ from .config import DEFAULT_PRODUCT_ANALYZER, default_output_path, normalize_ana
 from .schema import write_result
 from .settings import AnalysisSettings, CaptionSettings, TrimSettings
 from .pipeline.analyze import analyze_video
-from .pipeline.captioning import caption_directory
+from .pipeline.captioning import caption_directory, find_caption_ffmpeg
 from .pipeline.trimming import create_highlights_from_result
 
 
@@ -19,7 +19,12 @@ def parse_args(argv=None, default_analyzer=None):
     parser = argparse.ArgumentParser(
         description="Analyze fishing videos and prepare highlight candidates."
     )
-    parser.add_argument("--analyzer", choices=sorted(ANALYZER_CHOICES), default="gemini")
+    parser.add_argument(
+        "--analyzer",
+        choices=sorted(ANALYZER_CHOICES),
+        default=None,
+        help=f"Default: {DEFAULT_PRODUCT_ANALYZER}. Set FISHING_HIGHLIGHTS_ANALYZER to change it.",
+    )
     parser.add_argument("--model", default=None)
     parser.add_argument("--video", required=True)
     parser.add_argument("--output", default=None)
@@ -131,6 +136,8 @@ def main(argv=None, default_analyzer=None):
     video_path = Path(args.video)
     if not video_path.exists():
         raise FileNotFoundError(video_path)
+    if args.include_captions:
+        find_caption_ffmpeg()  # stop before the analysis if captions can't be added
 
     settings = build_analysis_settings(args)
     result = analyze_video(video_path, settings)

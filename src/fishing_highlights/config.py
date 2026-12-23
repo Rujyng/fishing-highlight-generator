@@ -10,7 +10,7 @@ JSON_RESULTS_DIR = Path("json_results")
 SECRETS_DIR = Path("secrets")
 LOCAL_HIGHLIGHTS_DIR = Path("highlights")
 
-DEFAULT_PRODUCT_ANALYZER = os.getenv("FISHING_HIGHLIGHTS_ANALYZER", "gemini")
+DEFAULT_PRODUCT_ANALYZER = os.getenv("FISHING_HIGHLIGHTS_ANALYZER") or "gemini"
 
 ANALYZER_ALIASES = {
     "rekog": "rekognition",

@@ -9,6 +9,7 @@ from ..config import JSON_RESULTS_DIR, LOCAL_HIGHLIGHTS_DIR
 from ..schema import INTERESTING_EVENTS
 from ..settings import CatchSettings, TrimSettings
 from ..video import get_video_duration
+from .captioning import captioned_name
 from .speech import align_stories
 
 
@@ -46,84 +47,77 @@ def resolve_json_path(json_arg):
     return json_path
 
 
-def merge_windows(windows, video_duration, pad=10, merge_gap=80, max_duration=90):
-    if not windows:
-        return []
+def best_part(windows, run_end, pad, max_duration):
+    """Choose the part of a long run of windows with the best moment and the most other good ones."""
+    parts = []
+    for index, window in enumerate(windows):
+        spare = max_duration - (window["end"] - window["start"])
+        start = max(0, window["start"] - min(pad, max(0, spare / 2)))
+        end = min(start + max_duration, run_end)
+        kept = [window] + [item for item in windows[index + 1:] if item["end"] <= end]
+        parts.append({"start": start, "end": end, "windows": kept})
 
-    padded = []
-    for window in windows:
+    def value(part):
+        scores = [window["score"] for window in part["windows"]]
+        return max(scores), sum(scores)
+
+    return max(parts, key=value)
+
+
+def merge_windows(windows, video_duration, pad=10, merge_gap=80, max_duration=90):
+    """Join windows that overlap or sit close together into clips of at most max_duration seconds."""
+    runs = []
+    for window in sorted(windows, key=lambda item: item["start"]):
         start = max(0, window["start"] - pad)
         end = min(video_duration, window["end"] + pad)
-
-        padded.append(
-            {
-                "start": start,
-                "end": end,
-                "duration": end - start,
-                "score": window["score"],
-                "event_types": {window["event_type"]},
-            }
-        )
-
-    padded.sort(key=lambda item: item["start"])
-
-    no_overlap = []
-    current = padded[0]
-
-    for segment in padded[1:]:
-        if segment["start"] <= current["end"]:
-            current["end"] = max(current["end"], segment["end"])
-            current["duration"] = current["end"] - current["start"]
-            current["score"] += segment["score"]
-            current["event_types"].update(segment["event_types"])
+        if runs and start <= runs[-1]["end"]:
+            runs[-1]["end"] = max(runs[-1]["end"], end)
+            runs[-1]["windows"].append(window)
         else:
-            no_overlap.append(current)
-            current = segment
+            runs.append({"start": start, "end": end, "windows": [window]})
 
-    no_overlap.append(current)
+    runs = [
+        best_part(run["windows"], run["end"], pad, max_duration)
+        if run["end"] - run["start"] > max_duration
+        else run
+        for run in runs
+    ]
+
+    def total_duration(parts):
+        return sum(part["end"] - part["start"] for part in parts)
+
+    groups = []
+    for run in runs:
+        if (
+            groups
+            and run["start"] - groups[-1][-1]["end"] <= merge_gap
+            and total_duration(groups[-1] + [run]) <= max_duration
+        ):
+            groups[-1].append(run)
+        else:
+            groups.append([run])
 
     clips = []
-    current_segments = [no_overlap[0]]
-    current_score = no_overlap[0]["score"]
-    current_event_types = set(no_overlap[0]["event_types"])
-
-    def total_duration(segments):
-        return sum(segment["duration"] for segment in segments)
-
-    def append_clip():
+    for group in groups:
+        kept = [window for part in group for window in part["windows"]]
         clips.append(
             {
-                "start": round(current_segments[0]["start"], 2),
-                "end": round(current_segments[-1]["end"], 2),
+                "start": round(group[0]["start"], 2),
+                "end": round(group[-1]["end"], 2),
                 "segments": [
                     {
-                        "start": round(segment["start"], 2),
-                        "end": round(segment["end"], 2),
-                        "duration": round(segment["duration"], 2),
+                        "start": round(part["start"], 2),
+                        "end": round(part["end"], 2),
+                        "duration": round(part["end"] - part["start"], 2),
                     }
-                    for segment in current_segments
+                    for part in group
                 ],
-                "duration": round(total_duration(current_segments), 2),
-                "score": current_score,
-                "event_types": sorted(current_event_types),
+                "duration": round(total_duration(group), 2),
+                # The best moment, not the total: a long clip isn't better just for being long
+                "score": max(window["score"] for window in kept),
+                "event_types": sorted({window["event_type"] for window in kept}),
             }
         )
-
-    for segment in no_overlap[1:]:
-        gap = segment["start"] - current_segments[-1]["end"]
-        new_duration = total_duration(current_segments) + segment["duration"]
-
-        if gap <= merge_gap and new_duration <= max_duration:
-            current_segments.append(segment)
-            current_score += segment["score"]
-            current_event_types.update(segment["event_types"])
-        else:
-            append_clip()
-            current_segments = [segment]
-            current_score = segment["score"]
-            current_event_types = set(segment["event_types"])
-
-    append_clip()
     return clips
 
 
@@ -302,6 +296,22 @@ def trim_video(video_path, output_path, segments):
     concat_file.unlink()
 
 
+def previous_clips(output_dir):
+    """The clips that the last run made in this folder, according to the summary it left."""
+    try:
+        with open(output_dir / "highlight_summary.json", "r", encoding="utf-8") as file:
+            names = [Path(clip["output_file"]).name for clip in json.load(file)["clips"]]
+    except (OSError, ValueError, KeyError, TypeError):
+        return set()
+    return {output_dir / name for name in names if name.endswith(".mp4")}
+
+
+def remove_clips(clips):
+    for path in sorted(clips):
+        path.unlink(missing_ok=True)
+        (path.parent / "captioned" / captioned_name(path)).unlink(missing_ok=True)
+
+
 def create_highlights_from_result(video_path, result, output_dir=None, settings=None):
     settings = settings or TrimSettings()
     video_path = Path(video_path)
@@ -321,9 +331,12 @@ def create_highlights_from_result(video_path, result, output_dir=None, settings=
             merge_gap=settings.merge_gap,
             max_duration=settings.max_duration,
         )
+        clips.sort(key=lambda clip: (-clip["score"], clip["start"]))
+        clips = [{"rank": rank, **clip} for rank, clip in enumerate(clips, start=1)]
 
+    old_clips = previous_clips(output_dir)
     if not clips:
-        print("No highlights found.")
+        print("No highlights found." + (" Kept the clips from the last run." if old_clips else ""))
         return {"clips": [], "output_dir": str(output_dir)}
 
     for index, clip in enumerate(clips, start=1):
@@ -337,6 +350,8 @@ def create_highlights_from_result(video_path, result, output_dir=None, settings=
         print(f"Creating {output_path}")
         trim_video(video_path, output_path, segments=clip["segments"])
         clip["output_file"] = str(output_path)
+
+    remove_clips(old_clips - {output_dir / Path(clip["output_file"]).name for clip in clips})
 
     summary = {"clips": clips, "output_dir": str(output_dir)}
     summary_path = output_dir / "highlight_summary.json"

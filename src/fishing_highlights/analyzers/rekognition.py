@@ -240,6 +240,14 @@ def make_candidates(scored_windows, min_score, pad_seconds):
     return candidates
 
 
+def delete_upload(s3, bucket, key):
+    try:
+        s3.delete_object(Bucket=bucket, Key=key)
+        print("Deleted the uploaded video from S3.")
+    except Exception as error:
+        print(f"Could not delete s3://{bucket}/{key}, so it is still stored there: {error}")
+
+
 def analyze_video(video_path: Path, settings: AnalysisSettings):
     import boto3
     from boto3.s3.transfer import TransferConfig
@@ -274,16 +282,19 @@ def analyze_video(video_path: Path, settings: AnalysisSettings):
     )
     print("Upload complete.")
 
-    job_id = start_rekognition_job(
-        rekog=rekog,
-        bucket=settings.bucket,
-        key=s3_key,
-        min_confidence=settings.min_confidence,
-    )
-    print(f"Started Rekognition job: {job_id}")
+    try:
+        job_id = start_rekognition_job(
+            rekog=rekog,
+            bucket=settings.bucket,
+            key=s3_key,
+            min_confidence=settings.min_confidence,
+        )
+        print(f"Started Rekognition job: {job_id}")
 
-    wait_for_job(rekog, job_id)
-    labels = fetch_labels(rekog, job_id)
+        wait_for_job(rekog, job_id)
+        labels = fetch_labels(rekog, job_id)
+    finally:
+        delete_upload(s3, settings.bucket, s3_key)
     print(f"Fetched {len(labels)} label detections.")
 
     window_seconds = int(settings.window_seconds)

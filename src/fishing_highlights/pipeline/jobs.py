@@ -6,7 +6,7 @@ from ..config import default_output_path
 from ..schema import write_result
 from ..settings import AnalysisSettings, CaptionSettings, TrimSettings
 from .analyze import analyze_video
-from .captioning import caption_directory
+from .captioning import caption_directory, find_caption_ffmpeg
 from .trimming import create_highlights_from_result
 
 
@@ -20,6 +20,9 @@ def run_local_job(
     caption_settings: CaptionSettings | None = None,
 ):
     video_path = Path(video_path)
+    if include_captions:
+        find_caption_ffmpeg()  # stop before the analysis if captions can't be added
+
     result = analyze_video(video_path, analysis_settings)
 
     output_path = output_path or default_output_path(video_path, analysis_settings.analyzer)

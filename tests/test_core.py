@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -28,6 +29,8 @@ from fishing_highlights.analyzers.gemini import (
     read_catches,
     read_stories,
 )
+from fishing_highlights.analyzers import rekognition
+from fishing_highlights.pipeline.captioning import burn_captions, find_caption_ffmpeg
 from fishing_highlights.pipeline.speech import find_story_edges, split_sentences
 from fishing_highlights.pipeline.trimming import (
     build_catch_clip,
@@ -40,7 +43,7 @@ from fishing_highlights.pipeline.trimming import (
     trim_video,
 )
 from fishing_highlights.schema import rank_candidates
-from fishing_highlights.settings import AnalysisSettings, CatchSettings
+from fishing_highlights.settings import AnalysisSettings, CatchSettings, TrimSettings
 from fishing_highlights.video import build_windows, get_video_duration
 
 
@@ -107,6 +110,57 @@ class CoreBehaviorTests(unittest.TestCase):
         self.assertEqual(len(clips), 1)
         self.assertEqual(clips[0]["start"], 10)
         self.assertEqual(clips[0]["end"], 25)
+
+    def fish(self, *times_and_scores):
+        return [
+            {"start": start, "end": end, "score": score, "event_type": "fish_shown_on_camera"}
+            for start, end, score in times_and_scores
+        ]
+
+    def test_long_run_of_fish_is_cut_to_the_part_with_the_best_moment(self):
+        # Fish in view from 100s to 250s, at its best at 200s
+        windows = self.fish(*[(start, start + 10, 95 if start == 200 else 80) for start in range(100, 250, 10)])
+
+        [clip] = merge_windows(windows, video_duration=900, pad=10, merge_gap=60, max_duration=90)
+
+        self.assertEqual(clip["duration"], 90)
+        self.assertLessEqual(clip["start"], 200)
+        self.assertGreaterEqual(clip["end"], 210)
+
+    def test_one_window_longer_than_the_limit_is_cut(self):
+        [clip] = merge_windows(self.fish((100, 220, 80)), video_duration=900, pad=10, max_duration=90)
+
+        self.assertEqual((clip["start"], clip["end"]), (100, 190))
+
+        # Weaker moments inside it don't take its place
+        windows = self.fish((60, 80, 70), (100, 220, 95), (110, 120, 70), (225, 235, 70))
+        [clip] = merge_windows(windows, video_duration=900, pad=10, max_duration=90)
+        self.assertEqual((clip["start"], clip["end"], clip["score"]), (100, 190, 95))
+
+    def test_nearby_moments_are_joined_only_while_they_fit(self):
+        windows = self.fish((100, 120, 80), (150, 170, 90), (200, 220, 85))
+
+        clips = merge_windows(windows, video_duration=900, pad=10, merge_gap=60, max_duration=90)
+
+        self.assertEqual([spans(clip) for clip in clips], [[(90, 130), (140, 180)], [(190, 230)]])
+        # The best moment counts, not the total
+        self.assertEqual([clip["score"] for clip in clips], [90, 85])
+
+    def test_analyzer_can_be_set_in_the_environment(self):
+        code = "from fishing_highlights.cli import parse_args; print(parse_args({}).analyzer)"
+        video = ["--video", "video.mp4"]
+        cases = [
+            ("rekog", video, "rekognition"),
+            ("", video, "gemini"),
+            ("rekognition", video + ["--analyzer", "gemini"], "gemini"),
+        ]
+        for value, args, expected in cases:
+            with self.subTest(value=value, args=args):
+                env = {**os.environ, "PYTHONPATH": str(ROOT / "src"), "FISHING_HIGHLIGHTS_ANALYZER": value}
+                run = subprocess.run(
+                    [sys.executable, "-c", code.format(args)], env=env, capture_output=True, text=True, check=True
+                )
+                self.assertEqual(run.stdout.strip(), expected)
 
     def test_analyzer_aliases_and_output_paths(self):
         self.assertEqual(normalize_analyzer("rekog"), "rekognition")
@@ -430,6 +484,64 @@ class GeminiScanTests(unittest.TestCase):
         self.assertEqual((result["catches"], result["stories"]), ([], []))
 
 
+class RekognitionUploadTests(unittest.TestCase):
+    """Runs the Rekognition analyzer with a stand-in for AWS."""
+
+    def analyze(self, status="SUCCEEDED", delete_error=None):
+        s3, rekog = mock.Mock(), mock.Mock()
+        s3.delete_object.side_effect = delete_error
+        rekog.start_label_detection.return_value = {"JobId": "job"}
+        rekog.get_label_detection.return_value = {
+            "JobStatus": status,
+            "Labels": [{"Timestamp": 12000, "Label": {"Name": "Fish", "Confidence": 99}}],
+        }
+        modules = {name: types.ModuleType(name) for name in ("boto3", "boto3.s3", "boto3.s3.transfer", "botocore", "botocore.config")}
+        modules["boto3"].client = lambda name, **_: {"s3": s3, "rekognition": rekog}[name]
+        modules["boto3.s3.transfer"].TransferConfig = modules["botocore.config"].Config = mock.Mock()
+        settings = apply_analyzer_defaults(AnalysisSettings("rekognition", bucket="bucket"))
+        try:
+            with mock.patch.dict(sys.modules, modules), mock.patch("builtins.print"):
+                return rekognition.analyze_video(Path("trip.mp4"), settings)
+        finally:
+            uploaded_key = s3.upload_file.call_args.args[2]
+            s3.delete_object.assert_called_once_with(Bucket="bucket", Key=uploaded_key)
+
+    def test_upload_is_deleted_after_a_run(self):
+        self.assertEqual(self.analyze()["candidate_highlights"][0]["start_sec"], 5)
+
+    def test_upload_is_deleted_when_the_job_fails(self):
+        with self.assertRaisesRegex(RuntimeError, "job failed"):
+            self.analyze(status="FAILED")
+
+    def test_failing_to_delete_the_upload_does_not_lose_the_results(self):
+        result = self.analyze(delete_error=RuntimeError("AccessDenied"))
+
+        self.assertEqual(len(result["candidate_highlights"]), 1)
+
+
+class CaptionFfmpegTests(unittest.TestCase):
+    def find(self, *filter_lists):
+        """Look on a PATH with one fake FFmpeg for each list of filters."""
+        with tempfile.TemporaryDirectory() as tmp:
+            folders = [Path(tmp) / "empty"]
+            for index, filters in enumerate(filter_lists):
+                folders.append(Path(tmp) / str(index))
+                folders[-1].mkdir()
+                program = folders[-1] / "ffmpeg"
+                program.write_text(f"#!/bin/sh\necho ' .. {filters}   V->V   Some text about subtitles '\n")
+                program.chmod(0o755)
+            with mock.patch.dict("os.environ", {"PATH": os.pathsep.join(map(str, folders))}):
+                return Path(find_caption_ffmpeg()).parent.name
+
+    def test_skips_an_ffmpeg_that_cannot_draw_subtitles(self):
+        self.assertEqual(self.find("overlay", "subtitles", "subtitles"), "1")
+
+    def test_says_what_is_missing_when_none_can(self):
+        for found in ([], ["overlay"]):
+            with self.subTest(found=found), self.assertRaisesRegex(RuntimeError, "subtitles filter"):
+                self.find(*found)
+
+
 def story(start, end, interest=70, title=""):
     return {"type": "tip", "start": start, "end": end, "interest": interest, "title": title, "quote": "",
             "opening": "", "closing": ""}
@@ -658,6 +770,67 @@ class TrimVideoTests(unittest.TestCase):
         self.assertEqual(made["older"], ["highlight_01_fish_shown_on_camera_0s_to_19s.mp4"])
         self.assertEqual(made["empty"], [])
         self.assertEqual([clip["rank"] for clip in summary["clips"]], [1, 2, 3])
+
+    def test_rerun_replaces_only_the_clips_the_last_run_made(self):
+        def result(*starts):
+            return {"candidate_highlights": [
+                {"start_sec": start, "end_sec": start + 2, "score": 70 + start, "event_type": "fish_shown_on_camera"}
+                for start in starts
+            ]}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source, folder = Path(tmp) / "source.mp4", Path(tmp) / "clips"
+            subprocess.run(
+                ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=64x64:rate=10:duration=30",
+                 "-pix_fmt", "yuv420p", str(source)],
+                check=True,
+            )
+
+            def run(*starts):
+                with mock.patch("builtins.print"):
+                    create_highlights_from_result(source, result(*starts), folder, TrimSettings(pad=1, merge_gap=0))
+                return sorted(str(path.relative_to(folder)) for path in folder.rglob("*.mp4"))
+
+            name = "highlight_{:02d}_fish_shown_on_camera_{}s_to_{}s.mp4".format
+            # The best moment comes first
+            self.assertEqual(run(5, 20), [name(1, 19, 23), name(2, 4, 8)])
+
+            (folder / "captioned").mkdir()
+            for path in ("my_own.mp4", "captioned/my_own.mp4", f"captioned/{Path(name(2, 4, 8)).stem}_captioned.mp4"):
+                (folder / path).write_bytes(b"video")
+            after = [name(1, 19, 23), "my_own.mp4", "captioned/my_own.mp4"]
+            self.assertEqual(run(20), sorted(after))
+            # Nothing found: the last good clips stay
+            self.assertEqual(run(), sorted(after))
+
+    def test_captions_are_drawn_on_the_video(self):
+        try:
+            ffmpeg = find_caption_ffmpeg()
+        except RuntimeError as error:
+            self.skipTest(str(error))
+        with tempfile.TemporaryDirectory() as tmp:
+            source, srt, output = Path(tmp) / "clip.mp4", Path(tmp) / "clip.srt", Path(tmp) / "captioned" / "clip.mp4"
+            output.parent.mkdir()
+            subprocess.run(
+                ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=blue:size=320x180:rate=10:duration=2",
+                 "-pix_fmt", "yuv420p", str(source)],
+                check=True,
+            )
+            srt.write_text("1\n00:00:00,000 --> 00:00:01,000\nNice fish\n\n")
+
+            burn_captions(source, srt, output, margin_v=30, ffmpeg=ffmpeg)
+
+            # White letters on blue while the caption shows, plain blue after it
+            self.assertGreater(self.brightest(output, 0.5), 200)
+            self.assertLess(self.brightest(output, 1.5), 100)
+
+    def brightest(self, video, seconds):
+        return max(subprocess.run(
+            ["ffmpeg", "-v", "error", "-ss", str(seconds), "-i", str(video), "-frames:v", "1",
+             "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+            capture_output=True,
+            check=True,
+        ).stdout)
 
     def main_color(self, video, seconds):
         pixel = subprocess.run(

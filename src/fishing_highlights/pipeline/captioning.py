@@ -1,8 +1,31 @@
 from __future__ import annotations
 
 import argparse
+import os
+import re
+import shutil
 import subprocess
 from pathlib import Path
+
+
+def find_caption_ffmpeg():
+    """Return the first FFmpeg on the PATH that can draw subtitles. Many builds can't."""
+    for folder in os.get_exec_path():
+        ffmpeg = shutil.which("ffmpeg", path=folder)
+        if not ffmpeg:
+            continue
+        filters = subprocess.run([ffmpeg, "-hide_banner", "-filters"], capture_output=True, text=True).stdout
+        if re.search(r"^\s*\S+\s+subtitles\s", filters, re.MULTILINE):
+            return ffmpeg
+
+    raise RuntimeError(
+        "Captions need an FFmpeg that includes the subtitles filter, and none was found on your PATH. "
+        "On a Mac, the Homebrew package ffmpeg-full has it. You can also run this without captions."
+    )
+
+
+def captioned_name(video_path):
+    return f"{video_path.stem}_captioned.mp4"
 
 
 def srt_time(seconds):
@@ -97,7 +120,7 @@ def write_srt(segments, srt_path, hold_seconds=0.5, max_words=7, max_duration=2.
     return True
 
 
-def burn_captions(video_path, srt_path, output_path, margin_v):
+def burn_captions(video_path, srt_path, output_path, margin_v, ffmpeg="ffmpeg"):
     output_rel = f"captioned/{output_path.name}"
 
     subtitle_filter = (
@@ -106,7 +129,7 @@ def burn_captions(video_path, srt_path, output_path, margin_v):
     )
 
     command = [
-        "ffmpeg",
+        ffmpeg,
         "-y",
         "-i",
         video_path.name,
@@ -121,6 +144,7 @@ def burn_captions(video_path, srt_path, output_path, margin_v):
 
 
 def caption_directory(input_dir, model_name="base", hold_seconds=0.5, margin_v=30):
+    ffmpeg = find_caption_ffmpeg()
     import whisper
 
     input_dir = Path(input_dir)
@@ -153,7 +177,7 @@ def caption_directory(input_dir, model_name="base", hold_seconds=0.5, margin_v=3
             print(f"No clear speech found: {video_path.name}")
             continue
 
-        output_path = output_dir / f"{video_path.stem}_captioned.mp4"
+        output_path = output_dir / captioned_name(video_path)
 
         print(f"Creating captioned video: {output_path}")
 
@@ -162,6 +186,7 @@ def caption_directory(input_dir, model_name="base", hold_seconds=0.5, margin_v=3
             srt_path=srt_path,
             output_path=output_path,
             margin_v=margin_v,
+            ffmpeg=ffmpeg,
         )
 
         srt_path.unlink()
