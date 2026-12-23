@@ -6,6 +6,7 @@ import re
 import subprocess
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from ..schema import build_analysis_result
@@ -24,6 +25,17 @@ SCAN_EDGE_SECONDS = 5
 # A fish "landed" this soon after another one, with no new bite, is the same fish shown again
 SHOWN_AGAIN_SECONDS = 60
 DEFAULT_INTEREST = 50
+
+# Looking for a missed bite goes back from the landing in short parts, for up to 13 minutes.
+# In longer parts, Gemini often said the fish was already hooked when it wasn't.
+LOOK_BACK_SECONDS = 90
+LOOK_BACK_OVERLAP_SECONDS = 10
+MAX_LOOK_BACKS = 10
+BITE_TRIES = 3
+
+# Shown to Gemini around a catch when checking that it is real
+CHECK_BEFORE_SECONDS = 10
+CHECK_AFTER_SECONDS = 5
 
 REQUEST_TIMEOUT_SECONDS = 180  # without a limit, a dropped connection can hang forever
 MAX_BACKOFF_SECONDS = 60
@@ -85,6 +97,54 @@ CATCH_SCHEMA = {
     "required": ["catches"],
 }
 
+
+# Scans often miss the bite of a long fight, but asking about one short part finds it
+BITE_PROMPT = """
+Watch and listen to this short part of a fishing video.
+
+- at_start: what the angler is doing in the first three seconds. "fighting a fish" means holding a rod
+  that is bent under the weight of a fish, or reeling one in. Everything else is "something else", such as
+  driving, casting, waiting, talking, or rods standing in their holders.
+- bite_evidence: what you see and hear at the moment a fish gets hooked in this part.
+- bite: MM:SS.s from the start of this video, the first instant the rod is pulled or the angler jerks it to
+  set the hook. The angler often shouts something like "fish on!" right after, so the bite is just before
+  those words. Small nibbles, and rods that sway in their holders while the boat moves, are not the bite.
+  Use null if the angler was already fighting the fish when this video starts, or if no fish is hooked.
+"""
+
+BITE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "at_start": {"type": "string", "enum": ["fighting a fish", "something else"]},
+        "bite_evidence": {"type": "string"},
+        "bite": _TIME,
+    },
+    "required": ["at_start", "bite_evidence", "bite"],
+}
+
+# Doesn't mention what the scan reported, because Gemini tends to agree with what it is told
+CHECK_PROMPT = """
+Watch this short part of a fishing video and say what really happens in it. Don't assume that a fish is caught.
+
+- what_happens: one or two sentences on what you see, in order.
+- hooked: true only if you see a fish pulling on the main angler's own line, with the rod bent or shaking
+  under its weight. The main angler is the person filming, or the one the video follows.
+- who_lands_it: who brings a fish out of the water into their own net, hands or boat. "main angler",
+  "someone else" if it is another person nearby, such as a friend in another boat, or "nobody".
+
+These are not catches: animals swimming or jumping freely, underwater views of animals that are not on a
+line, crab pots and nets, and a rod that is only bouncing in its holder.
+"""
+
+CHECK_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "what_happens": {"type": "string"},
+        "hooked": {"type": "boolean"},
+        "who_lands_it": {"type": "string", "enum": ["main angler", "someone else", "nobody"]},
+    },
+    "required": ["what_happens", "hooked", "who_lands_it"],
+}
 
 # Asked on its own: asking for a score while finding catches made Gemini list the same fish twice
 RATING_PROMPT = """
@@ -523,6 +583,65 @@ def merge_scans(scans):
     return sorted(kept, key=catch_begin)
 
 
+def find_bite(open_part, landed, earliest):
+    """Look back from a landing, one part at a time. Returns the bite and its evidence, or None."""
+    end = landed
+    for _ in range(MAX_LOOK_BACKS):
+        start = max(earliest, end - LOOK_BACK_SECONDS)
+        length = end - start
+        if length < SCAN_EDGE_SECONDS:
+            break
+        with open_part(start, end) as ask_gemini:
+            answers = [ask_gemini(BITE_PROMPT, BITE_SCHEMA)]
+            if answers[0]["at_start"] == "fighting a fish":
+                if start == earliest:
+                    break
+                end = start + LOOK_BACK_OVERLAP_SECONDS
+                continue
+            answers += [ask_gemini(BITE_PROMPT, BITE_SCHEMA) for _ in range(BITE_TRIES - 1)]
+        bites = [
+            (bite, str(answer["bite_evidence"]).strip())
+            for answer in answers
+            if (bite := parse_time(answer["bite"])) is not None and bite < length
+        ]
+        if not bites:
+            break
+        # Wrong answers are usually late: they give a later pull on the rod instead of the first
+        bite, evidence = min(bites)
+        return round(start + bite, 2), evidence
+    return None
+
+
+def add_missing_bites(catches, open_part):
+    """Turn landings into full catches by finding the bites that the scans missed."""
+    completed = []
+    for catch in catches:
+        if catch["bite"] is None:
+            # The fight can't have started before the previous fish was landed
+            landings = [c["landed"] for c in catches if c["landed"] is not None]
+            earliest = max((time for time in landings if time < catch["landed"]), default=0)
+            print(f"Looking for the bite before the landing at {catch['landed']:.0f}s")
+            found = find_bite(open_part, catch["landed"], earliest)
+            if found:
+                bite, evidence = found
+                catch = {**catch, "type": "full_catch", "bite": bite, "bite_evidence": evidence}
+        completed.append(catch)
+    # A scan may have seen the start of the same fight and taken it for a fish that got away
+    return merge_scans([(0, completed)])
+
+
+def is_real_catch(catch, open_part, duration):
+    """Watch one catch again on its own. Scans sometimes report animals swimming past or a friend's fish."""
+    start = max(0, catch_begin(catch) - CHECK_BEFORE_SECONDS)
+    end = min(duration, catch["end"] + CHECK_AFTER_SECONDS)
+    with open_part(start, end) as ask_gemini:
+        seen = ask_gemini(CHECK_PROMPT, CHECK_SCHEMA)
+    real = seen["hooked"] and (catch["landed"] is None or seen["who_lands_it"] == "main angler")
+    if not real:
+        print(f"Dropped at {start:.0f}s: {catch['summary']} Second look: {seen['what_happens']}")
+    return real
+
+
 def analyze_video(video_path: Path, settings: AnalysisSettings):
     from google import genai
     from google.genai import types
@@ -552,24 +671,31 @@ def analyze_video(video_path: Path, settings: AnalysisSettings):
 
     scans, stories = [], []
     with tempfile.TemporaryDirectory() as tmp:
-        for index, (start, end) in enumerate(windows, start=1):
-            print(f"Looking for catches and stories in {start:.0f}s-{end:.0f}s")
-            clip_path = Path(tmp) / f"window_{index:04d}.mp4"
+
+        @contextmanager
+        def open_part(start, end):
+            """Upload one part of the video and give a function that asks Gemini about it."""
+            clip_path = Path(tmp) / "part.mp4"
             cut_clip(video_path, clip_path, start, end - start)
             uploaded = retry(lambda: upload_clip(client, clip_path))
-
-            def ask_gemini(prompt, schema):
-                return retry(lambda: ask(client, uploaded, settings.model_name, prompt, schema))
-
             try:
+                yield lambda prompt, schema: retry(
+                    lambda: ask(client, uploaded, settings.model_name, prompt, schema)
+                )
+            finally:
+                delete_upload(client, uploaded)
+
+        for start, end in windows:
+            print(f"Looking for catches and stories in {start:.0f}s-{end:.0f}s")
+            with open_part(start, end) as ask_gemini:
                 # One question at a time: catches are found less reliably when more is asked at once
                 catches = read_catches(ask_gemini(CATCH_PROMPT, CATCH_SCHEMA), start, end - start)
                 scans.append((end, rate_catches(ask_gemini, catches, start)))
                 stories += read_stories(ask_gemini(STORY_PROMPT, STORY_SCHEMA), start, end - start)
-            finally:
-                delete_upload(client, uploaded)
 
-    catches = merge_scans(scans)
+        catches = [c for c in merge_scans(scans) if is_real_catch(c, open_part, duration)]
+        catches = add_missing_bites(catches, open_part)
+
     return build_analysis_result(
         video_path, [], [], catches=catches, stories=pick_stories(stories, catches)
     )

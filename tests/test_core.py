@@ -6,6 +6,7 @@ import sys
 import tempfile
 import types
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -18,8 +19,11 @@ from fishing_highlights.cli import parse_args
 from fishing_highlights.analyzers import gemini
 from fishing_highlights.analyzers.gemini import (
     GeminiReplyError,
+    add_missing_bites,
     call_with_retries,
     catch_type,
+    find_bite,
+    is_real_catch,
     is_retryable_error as is_retryable_gemini_error,
     merge_scans,
     parse_json,
@@ -30,7 +34,7 @@ from fishing_highlights.analyzers.gemini import (
     read_stories,
 )
 from fishing_highlights.analyzers import rekognition
-from fishing_highlights.pipeline.captioning import burn_captions, find_caption_ffmpeg
+from fishing_highlights.pipeline.captioning import burn_captions, caption_directory, find_caption_ffmpeg, write_srt
 from fishing_highlights.pipeline.speech import find_story_edges, split_sentences
 from fishing_highlights.pipeline.trimming import (
     build_catch_clip,
@@ -412,6 +416,97 @@ class GeminiCatchTests(unittest.TestCase):
         )
 
 
+class SecondLookTests(unittest.TestCase):
+    def part_opener(self, answer):
+        """Stands in for Gemini. Remembers which parts of the video it was shown."""
+        shown = []
+
+        @contextmanager
+        def open_part(start, end):
+            shown.append((start, end))
+            yield lambda prompt, schema: answer(start, end)
+
+        return open_part, shown
+
+    def fight(self, bite):
+        """Answers like Gemini would for a fish hooked at this time."""
+        def answer(start, end):
+            return {
+                "at_start": "fighting a fish" if bite < start else "something else", "bite_evidence": "the rod bends",
+                "bite": "%02d:%02d" % divmod(bite - start, 60) if start <= bite < end else None,
+            }
+
+        return self.part_opener(answer)
+
+    def test_looks_back_until_it_finds_the_bite_of_a_long_fight(self):
+        open_part, shown = self.fight(bite=317)
+
+        self.assertEqual(find_bite(open_part, 630, 0), (317, "the rod bends"))
+        self.assertEqual(shown, [(540, 630), (460, 550), (380, 470), (300, 390)])
+
+    def test_earliest_bite_of_several_answers_is_used(self):
+        answers = iter(["00:23.1", None, "00:17.3"])
+        open_part, _ = self.part_opener(
+            lambda *_: {"at_start": "something else", "bite_evidence": "", "bite": next(answers)}
+        )
+
+        self.assertEqual(find_bite(open_part, 90, 0), (17.3, ""))
+
+    def test_never_looks_before_the_previous_landing(self):
+        open_part, shown = self.fight(bite=100)
+
+        self.assertIsNone(find_bite(open_part, 200, 125))
+        self.assertEqual(shown, [(125, 200)])
+        # Too little room for a fight
+        self.assertIsNone(find_bite(open_part, 3, 0))
+        self.assertEqual(len(shown), 1)
+
+    def test_gives_up_when_no_bite_is_seen_or_the_fight_never_seems_to_start(self):
+        for at_start, looks in (("something else", 1), ("fighting a fish", gemini.MAX_LOOK_BACKS)):
+            with self.subTest(at_start=at_start):
+                open_part, shown = self.part_opener(
+                    lambda *_: {"at_start": at_start, "bite_evidence": "", "bite": None}
+                )
+                self.assertIsNone(find_bite(open_part, 9000, 0))
+                self.assertEqual(len(shown), looks)
+
+    def test_landing_and_unfinished_fight_become_one_full_catch(self):
+        # One scan saw the bite but ran out before the landing, two parts later
+        before, unfinished, landing = catch(20, 40, 60), catch(317, None, 480), catch(None, 630, 646, best_look=636)
+        open_part, _ = self.fight(bite=317)
+
+        with mock.patch("builtins.print"):
+            found = add_missing_bites([before, unfinished, landing], open_part)
+
+        self.assertEqual(
+            [(c["type"], c["bite"], c["landed"], c["best_look"], c["end"]) for c in found],
+            [("full_catch", 20, 40, None, 60), ("full_catch", 317, 630, 636, 646)],
+        )
+
+    def test_landing_stays_when_its_bite_is_not_found(self):
+        landing = catch(None, 630, 646)
+        open_part, _ = self.part_opener(lambda *_: {"at_start": "something else", "bite_evidence": "", "bite": None})
+
+        with mock.patch("builtins.print"):
+            self.assertEqual(add_missing_bites([landing], open_part), [landing])
+
+    def test_only_catches_that_hold_up_on_a_second_look_are_kept(self):
+        for found, hooked, who, kept in (
+            (catch(100, 130, 150), True, "main angler", True),
+            (catch(None, 130, 150), True, "main angler", True),
+            (catch(100, 130, 150), False, "nobody", False),  # animals swimming past
+            (catch(100, 130, 150), False, "someone else", False),  # a friend's fish
+            (catch(100, 130, 150), True, "nobody", False),
+            (catch(100, None, 150), True, "nobody", True),  # got away, as reported
+        ):
+            with self.subTest(found=found, hooked=hooked, who=who), mock.patch("builtins.print"):
+                open_part, shown = self.part_opener(
+                    lambda *_: {"what_happens": "", "hooked": hooked, "who_lands_it": who}
+                )
+                self.assertIs(is_real_catch(found, open_part, duration=152), kept)
+                self.assertEqual(shown, [((found["bite"] or found["landed"]) - 10, 152)])
+
+
 class GeminiScanTests(unittest.TestCase):
     """Runs the whole scan with a stand-in for Gemini."""
 
@@ -449,6 +544,8 @@ class GeminiScanTests(unittest.TestCase):
         """A fish bites at 1:53 and is landed at 2:55. A tip is told at 5:17."""
         if kind == "ratings":
             return {"ratings": [80]}
+        if kind == "what_happens":
+            return {"what_happens": "", "hooked": True, "who_lands_it": "main angler"}
         if kind == "catches":
             if start == 0:
                 return reply(bite="01:53", landed="02:55", best_look="03:48", end="03:59")
@@ -470,7 +567,40 @@ class GeminiScanTests(unittest.TestCase):
         self.assertEqual(
             asked,
             [(0, "catches"), (0, "ratings"), (0, "stories"), (120, "catches"), (120, "ratings"),
-             (120, "stories"), (240, "catches"), (240, "stories")],
+             (120, "stories"), (240, "catches"), (240, "stories"), (103, "what_happens")],
+        )
+
+    def test_false_catch_is_dropped_and_a_long_fight_is_shown_from_its_bite(self):
+        def answer(start, kind):
+            """Porpoises swim past at 1:00. A fish bites at 5:17 and is landed at 10:30, but no scan sees the bite."""
+            if kind == "ratings":
+                return {"ratings": [95]}
+            if kind == "stories":
+                return {"stories": []}
+            if kind == "what_happens":
+                real = start > 60
+                return {"what_happens": "", "hooked": real, "who_lands_it": "main angler" if real else "nobody"}
+            if kind == "at_start":
+                already_on = start > 317
+                return {
+                    "at_start": "fighting a fish" if already_on else "something else", "bite_evidence": "",
+                    "bite": None if already_on else "%02d:%02d" % divmod(317 - start, 60),
+                }
+            if start == 0:
+                return reply(bite="01:00", landed="01:15", end="01:20")
+            if start == 360:
+                return reply(bite="00:00", end="04:00")  # still fighting: no bite, no landing
+            return reply(landed="%02d:%02d" % divmod(630 - start, 60), end="%02d:%02d" % divmod(646 - start, 60)) \
+                if start in (480, 600) else {"catches": []}
+
+        result, asked = self.analyze(700, answer)
+
+        [found] = result["catches"]
+        self.assertEqual((found["type"], found["bite"], found["landed"], found["end"]), ("full_catch", 317, 630, 646))
+        self.assertEqual(
+            asked[-8:],
+            [(50, "what_happens"), (620, "what_happens"), (540, "at_start"), (460, "at_start"),
+             (380, "at_start")] + [(300, "at_start")] * 3,
         )
 
     def test_failing_to_delete_an_upload_does_not_lose_the_results(self):
@@ -540,6 +670,52 @@ class CaptionFfmpegTests(unittest.TestCase):
         for found in ([], ["overlay"]):
             with self.subTest(found=found), self.assertRaisesRegex(RuntimeError, "subtitles filter"):
                 self.find(*found)
+
+
+class CaptionTextTests(unittest.TestCase):
+    def test_leaves_out_text_whisper_is_not_confident_about(self):
+        def line(text, confidence):
+            return {"start": 0, "end": 1, "text": text, "no_speech_prob": 0.2, "avg_logprob": confidence}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            srt = Path(tmp) / "clip.srt"
+            self.assertTrue(write_srt([line("nonsense", -5.2), line("Nice fish.", -0.7)], srt))
+            text = srt.read_text()
+            self.assertFalse(write_srt([line("nonsense", -5.2)], srt))
+        self.assertIn("Nice fish.", text)
+        self.assertNotIn("nonsense", text)
+
+
+class CaptionLanguageTests(unittest.TestCase):
+    def languages_used(self, *guesses, multilingual=True):
+        """Caption one fake clip per guess, and return the language Whisper was given for each."""
+        model = mock.MagicMock(is_multilingual=multilingual)
+        model.detect_language.side_effect = [(None, guess) for guess in guesses]
+        model.transcribe.return_value = {"segments": []}
+        whisper = mock.MagicMock()
+        whisper.load_model.return_value = model
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(sys.modules, {"whisper": whisper}),
+            mock.patch("fishing_highlights.pipeline.captioning.find_caption_ffmpeg"),
+            mock.patch("builtins.print"),
+        ):
+            for index in range(len(guesses)):
+                (Path(tmp) / f"{index}.mp4").touch()
+            caption_directory(tmp)
+        return [call.kwargs["language"] for call in model.transcribe.call_args_list]
+
+    def test_an_unsure_clip_gets_the_language_of_the_others(self):
+        noisy = {"es": 0.17, "pt": 0.13, "en": 0.05}
+
+        self.assertEqual(self.languages_used({"en": 0.97, "es": 0.01}, noisy), ["en", "en"])
+        self.assertEqual(self.languages_used(noisy, noisy, {"en": 0.97, "es": 0.01}), ["en"] * 3)
+
+    def test_other_languages_still_work(self):
+        self.assertEqual(self.languages_used({"es": 0.9, "en": 0.05}, {"en": 0.3, "es": 0.2}), ["es", "es"])
+
+    def test_english_only_models_are_not_asked_for_a_language(self):
+        self.assertEqual(self.languages_used({}, multilingual=False), ["en"])
 
 
 def story(start, end, interest=70, title=""):

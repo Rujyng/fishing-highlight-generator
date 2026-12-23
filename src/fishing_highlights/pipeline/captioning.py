@@ -8,6 +8,10 @@ import subprocess
 from pathlib import Path
 
 
+# Below this, Whisper counts its own answer as failed. It still returns the text, which is mostly nonsense.
+MIN_CONFIDENCE = -1.0
+
+
 def find_caption_ffmpeg():
     """Return the first FFmpeg on the PATH that can draw subtitles. Many builds can't."""
     for folder in os.get_exec_path():
@@ -59,7 +63,7 @@ def write_srt(segments, srt_path, hold_seconds=0.5, max_words=7, max_duration=2.
     captions = []
 
     for segment in segments:
-        if segment.get("no_speech_prob", 0) > 0.75:
+        if segment.get("no_speech_prob", 0) > 0.75 or segment.get("avg_logprob", 0) < MIN_CONFIDENCE:
             continue
 
         words = segment.get("words", [])
@@ -143,6 +147,26 @@ def burn_captions(video_path, srt_path, output_path, margin_v, ffmpeg="ffmpeg"):
     subprocess.run(command, cwd=video_path.parent, check=True)
 
 
+def spoken_language(model, recordings):
+    """Return the language spoken across all the clips, given their audio.
+
+    A clip of shouting and engine noise can sound like any language. The clips come from the same
+    video, so add up how sure Whisper is about each language: an unsure clip then counts for little.
+    """
+    import whisper
+
+    if not model.is_multilingual:
+        return "en"
+
+    totals = {}
+    for audio in recordings:
+        mel = whisper.log_mel_spectrogram(whisper.pad_or_trim(audio), model.dims.n_mels)
+        _, chances = model.detect_language(mel.to(model.device))
+        for language, chance in chances.items():
+            totals[language] = totals.get(language, 0) + chance
+    return max(totals, key=totals.get)
+
+
 def caption_directory(input_dir, model_name="base", hold_seconds=0.5, margin_v=30):
     ffmpeg = find_caption_ffmpeg()
     import whisper
@@ -161,10 +185,17 @@ def caption_directory(input_dir, model_name="base", hold_seconds=0.5, margin_v=3
         print("No .mp4 highlight files found.")
         return output_dir
 
-    for video_path in videos:
+    recordings = [whisper.load_audio(str(video_path)) for video_path in videos]
+    language = spoken_language(model, recordings)
+    print(f"Caption language: {language}")
+
+    for video_path, audio in zip(videos, recordings):
         print(f"Transcribing: {video_path.name}")
 
-        result = model.transcribe(str(video_path), word_timestamps=True)
+        # Without earlier text to lean on, Whisper makes up less over long stretches of noise
+        result = model.transcribe(
+            audio, language=language, word_timestamps=True, condition_on_previous_text=False
+        )
 
         srt_path = video_path.with_suffix(".srt")
         has_speech = write_srt(

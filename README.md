@@ -38,6 +38,9 @@ PYTHONPATH=src python -m fishing_highlights --video vids/live_fishing.mp4 --incl
 Captions need an FFmpeg with the `subtitles` filter, such as Homebrew's `ffmpeg-full`. If several
 are installed, the first one on your `PATH` that has it is used.
 
+Captions use the language Whisper hears across all the clips of a video. Lines it isn't confident about
+are left out, so noisy stretches can have no captions.
+
 Set `FISHING_HIGHLIGHTS_ANALYZER` to change the default backend. Rekognition runs upload the video to
 your S3 bucket and delete it afterwards, which needs the `s3:DeleteObject` permission.
 
@@ -55,12 +58,17 @@ With the default Gemini analyzer, each run looks for:
 - **Full catches:** the bite, the reeling and the result in one clip of up to 90 seconds. Long
   reeling is cut in the middle, and the result can jump ahead to the best look at the fish.
 - **Fish that got away:** from the bite to a few seconds after the fish is lost.
+- **Landings:** shown on their own when the bite can't be found.
 - **Stories, thoughts, tips and facts:** up to three moments when the angler says something that
   makes sense on its own. Whisper lines these clips up with whole sentences.
 
-Clips are numbered in that order, and from most to least interesting within each kind. The
-Rekognition and TwelveLabs analyzers find moments when a fish is visible instead, best first, and
-keep the best 90 seconds when the fish stays in view for longer.
+Gemini watches the video in overlapping four-minute parts. Then it watches each catch again on its own,
+which weeds out moments such as dolphins swimming past. If it saw a fish landed but not the bite, it
+looks back through the earlier parts for the bite, so long fights stay in one clip.
+
+Full catches are numbered first, then other catches, then stories, each from most to least
+interesting. The Rekognition and TwelveLabs analyzers find moments when a fish is visible instead,
+best first, and keep the best 90 seconds when the fish stays in view for longer.
 
 Each run saves its clips in `highlights/<video name>/` and replaces the ones the last run made there.
 Other files in that folder are left alone.
