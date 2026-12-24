@@ -2,10 +2,8 @@
 
 Python pipeline for turning fishing trip videos into downloadable highlight clips.
 
-The product direction is intentionally simple: visitors choose a sample video or upload
-their own video, choose whether captions should be included, and receive a set of
-highlight clips to download. The analysis backend is an internal configuration choice,
-not an end-user product control.
+The [demo page](https://tan-nguyen.dev/fishing-highlights.html) shows clips the generator made from
+one fishing video. To use it on your own video, run it on your computer as described below.
 
 ## Local Workflow
 
